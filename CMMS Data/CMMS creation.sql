@@ -1412,3 +1412,203 @@ ORDER BY
         ELSE 6
     END;
 GO
+
+/******* Add Work Order Operations********/
+
+
+
+/* ============================================================================
+   1. CREATE TABLE: WORK ORDER OPERATIONS (MULTI-STEP EXECUTION)
+============================================================================ */
+CREATE TABLE dbo.WorkOrderOperations (
+    OperationID         INT IDENTITY(1,1) PRIMARY KEY,
+    WorkOrderID         VARCHAR(20)    NOT NULL,
+    OperationNumber     VARCHAR(10)    NOT NULL, -- Standard CMMS step numbering: '0010', '0020', '0030'
+    WorkCenter          VARCHAR(40)    NOT NULL, -- e.g., 'HME-MECH', 'HME-ELEC', 'FIXED-PLANT', 'NDT-INSP'
+    TradeRole           VARCHAR(60)    NOT NULL,
+    RateID              VARCHAR(20)    NULL,     -- Links to LaborRatesAndCosts for planned cost estimation
+    OperationDesc       NVARCHAR(200)  NOT NULL,
+    OperationStatus     VARCHAR(25)    NOT NULL CHECK (OperationStatus IN ('Completed', 'In Progress', 'Scheduled', 'Skipped')),
+    PlannedHours        DECIMAL(6, 2)  NOT NULL CHECK (PlannedHours >= 0),
+    ActualHours         DECIMAL(6, 2)  NOT NULL DEFAULT 0.00 CHECK (ActualHours >= 0),
+    HourVariance        AS (CAST(ActualHours - PlannedHours AS DECIMAL(6, 2))) PERSISTED,
+    StatutorySignOff    BIT            NOT NULL DEFAULT 0, -- 1 = Statutory hold-point verified & signed
+    SignedOffBy         VARCHAR(50)    NULL,
+    CompletedDateTime   DATETIME2(0)   NULL,     -- Stored in Perth local time (AWST)
+    CONSTRAINT FK_WOOp_WO   FOREIGN KEY (WorkOrderID) REFERENCES dbo.WorkOrderManagement(WorkOrderID),
+    CONSTRAINT FK_WOOp_Rate FOREIGN KEY (RateID)      REFERENCES dbo.LaborRatesAndCosts(RateID),
+    CONSTRAINT UQ_WO_OpNum  UNIQUE (WorkOrderID, OperationNumber)
+);
+GO
+
+/* ============================================================================
+   2. POPULATE REALISTIC MULTI-STEP MINING WORK ORDER OPERATIONS
+============================================================================ */
+INSERT INTO dbo.WorkOrderOperations 
+    (WorkOrderID, OperationNumber, WorkCenter, TradeRole, RateID, OperationDesc, OperationStatus, PlannedHours, ActualHours, StatutorySignOff, SignedOffBy, CompletedDateTime)
+VALUES
+    -- WO-90001: CAT 793F Haul Truck 500hr Service (Multi-trade sequence)
+    ('WO-90001', '0010', 'HME-MECH',    'Heavy Duty Diesel Fitter',      'RT-001', 'Isolate battery & hydraulic accumulators; apply personal danger locks', 'Completed',   0.50, 0.50, 1, 'TECH-101', '2026-11-10 07:30:00'),
+    ('WO-90001', '0020', 'HME-MECH',    'Heavy Duty Diesel Fitter',      'RT-001', 'Drain engine oil, replace 4x CAT-1R-1808 filters & take ICP oil sample',  'Completed',   3.50, 4.00, 0, 'TECH-101', '2026-11-10 11:30:00'),
+    ('WO-90001', '0030', 'HME-ELEC',    'HV Electrician / Instro',       'RT-004', 'Inspect 24V starting/charging system, VIMS telemetry & emergency stops',  'Completed',   1.50, 1.50, 1, 'TECH-103', '2026-11-10 13:00:00'),
+    ('WO-90001', '0040', 'HME-MECH',    'Heavy Duty Diesel Fitter',      'RT-001', 'De-isolate, pressure test hydraulic circuits & sign off return to ops',  'Completed',   1.00, 0.50, 1, 'SUP-HME01','2026-11-10 13:30:00'),
+
+    -- WO-90002: Haul Truck 02 Hydraulic Pump Breakdown (In Progress)
+    ('WO-90002', '0010', 'HME-MECH',    'Heavy Duty Diesel Fitter',      'RT-002', 'Tag out truck in Heavy Vehicle Workshop bay 3; depressurize hoist tank', 'Completed',   1.00, 1.50, 1, 'TECH-101', '2026-12-02 20:30:00'),
+    ('WO-90002', '0020', 'HME-MECH',    'Heavy Duty Diesel Fitter',      'RT-002', 'Remove failed main hydraulic piston pump & flush suction manifold',     'Completed',   6.00, 7.50, 0, 'TECH-101', '2026-12-03 04:00:00'),
+    ('WO-90002', '0030', 'OEM-WESTRAC', 'WesTrac CAT Field Service Tech','RT-007', 'Install replacement CAT-388-9210 pump, set case drain & relief pressures', 'In Progress', 6.00, 5.00, 0, NULL,       NULL),
+
+    -- WO-90003: Primary Gyratory Crusher Liner Changeout (Planned Shutdown)
+    ('WO-90003', '0010', 'FIXED-PLANT', 'Fixed Plant Mechanical Fitter', 'RT-003', 'Perform LOTO isolation on crusher main drive & lube oil pumps',           'Scheduled',   1.50, 0.00, 1, NULL,       NULL),
+    ('WO-90003', '0020', 'FIXED-PLANT', 'Boilermaker / Welder',          'RT-005', 'Arc-air gouge and remove worn manganese concave liner segments',         'Scheduled',   12.00,0.00, 0, NULL,       NULL),
+    ('WO-90003', '0030', 'FIXED-PLANT', 'Fixed Plant Mechanical Fitter', 'RT-003', 'Install new Metso concave liner set & pour epoxy backing compound',      'Scheduled',   10.00,0.00, 0, NULL,       NULL),
+
+    -- WO-90008: Track Dozer 250hr Statutory Inspection
+    ('WO-90008', '0010', 'HME-MECH',    'Heavy Duty Diesel Fitter',      'RT-001', 'Statutory ROPS/FOPS structural check & service/park brake holding test', 'Completed',   2.50, 3.00, 1, 'TECH-101', '2026-11-20 10:00:00'),
+    ('WO-90008', '0020', 'HME-ELEC',    'HV Electrician / Instro',       'RT-004', 'Statutory AFFF fire suppression actuator & pressure gauge certification','Completed',   2.00, 2.00, 1, 'TECH-103', '2026-11-20 12:00:00');
+GO
+
+/* ============================================================================
+   3. ANALYTICS QUERY: PLANNED VS. ACTUAL HOURS & STATUTORY SIGN-OFF AUDIT
+============================================================================ */
+SELECT 
+    wo.WorkOrderID,
+    ar.AssetName,
+    wo.WOStatus AS HeaderStatus,
+    COUNT(op.OperationID) AS TotalOperations,
+    SUM(CASE WHEN op.OperationStatus = 'Completed' THEN 1 ELSE 0 END) AS CompletedOperations,
+    SUM(op.PlannedHours) AS TotalPlannedHours,
+    SUM(op.ActualHours) AS TotalActualHours,
+    SUM(op.HourVariance) AS NetHourVariance,
+    -- Flag WOs where all operations are done, but header is still open ("Ghost Backlog")
+    CASE 
+        WHEN wo.WOStatus <> 'Completed' 
+             AND COUNT(op.OperationID) = SUM(CASE WHEN op.OperationStatus = 'Completed' THEN 1 ELSE 0 END)
+        THEN 'ALERT: All Ops Completed - Close Header'
+        ELSE 'OK'
+    END AS BacklogAuditFlag
+FROM dbo.WorkOrderManagement wo
+INNER JOIN dbo.AssetRegistry ar ON wo.AssetID = ar.AssetID
+INNER JOIN dbo.WorkOrderOperations op ON wo.WorkOrderID = op.WorkOrderID
+GROUP BY wo.WorkOrderID, ar.AssetName, wo.WOStatus
+ORDER BY wo.WorkOrderID;
+GO
+
+/* Add work Order operations to all existing work orders*/
+
+
+SET NOCOUNT ON;
+
+BEGIN TRY
+    BEGIN TRANSACTION;
+
+    INSERT INTO dbo.WorkOrderOperations (
+        WorkOrderID,
+        OperationNumber,
+        WorkCenter,
+        TradeRole,
+        RateID,
+        OperationDesc,
+        OperationStatus,
+        PlannedHours,
+        ActualHours,
+        StatutorySignOff,
+        SignedOffBy,
+        CompletedDateTime
+    )
+    SELECT 
+        wo.WorkOrderID,
+        op.OperationNumber,
+        -- Route WorkCenter based on Asset Hierarchy (HME vs Fixed Plant)
+        CASE 
+            WHEN op.OperationNumber = '0030' THEN 'HME-ELEC'
+            WHEN ar.ParentAssetID = 'AST-1100' THEN 'HME-MECH'
+            ELSE 'FIXED-PLANT'
+        END AS WorkCenter,
+        -- Assign TradeRole
+        CASE 
+            WHEN op.OperationNumber = '0030' THEN 'HV Electrician / Instro'
+            WHEN ar.ParentAssetID = 'AST-1100' THEN 'Heavy Duty Diesel Fitter'
+            ELSE 'Fixed Plant Mechanical Fitter'
+        END AS TradeRole,
+        -- Map to active RateID in LaborRatesAndCosts
+        CASE 
+            WHEN op.OperationNumber = '0030' THEN 'RT-004'
+            WHEN ar.ParentAssetID = 'AST-1100' THEN 'RT-001'
+            ELSE 'RT-003'
+        END AS RateID,
+        op.OperationDesc,
+        -- Align OperationStatus with parent WorkOrder Status
+        CASE 
+            WHEN wo.WOStatus = 'Completed' THEN 'Completed'
+            WHEN wo.WOStatus = 'In Progress' AND op.OperationNumber = '0010' THEN 'Completed'
+            WHEN wo.WOStatus = 'In Progress' AND op.OperationNumber = '0020' THEN 'In Progress'
+            ELSE 'Scheduled'
+        END AS OperationStatus,
+        op.PlannedHours,
+        -- Calculate ActualHours only for Completed or In Progress steps
+        CASE 
+            WHEN wo.WOStatus = 'Completed' THEN 
+                CAST(op.PlannedHours + ((ABS(CHECKSUM(NEWID())) % 3 - 1) * 0.50) AS DECIMAL(6,2))
+            WHEN wo.WOStatus = 'In Progress' AND op.OperationNumber = '0010' THEN op.PlannedHours
+            WHEN wo.WOStatus = 'In Progress' AND op.OperationNumber = '0020' THEN CAST(op.PlannedHours * 0.50 AS DECIMAL(6,2))
+            ELSE 0.00
+        END AS ActualHours,
+        op.StatutorySignOff,
+        -- Populate SignedOffBy for completed operations
+        CASE 
+            WHEN wo.WOStatus = 'Completed' OR (wo.WOStatus = 'In Progress' AND op.OperationNumber = '0010')
+            THEN 'TECH-' + CAST(101 + (ABS(CHECKSUM(NEWID())) % 5) AS VARCHAR(5))
+            ELSE NULL
+        END AS SignedOffBy,
+        -- Populate AWST Completion Timestamp
+        CASE 
+            WHEN wo.WOStatus = 'Completed' 
+            THEN DATEADD(HOUR, op.HourOffset, CAST(ISNULL(wo.CompletedDate, wo.CreatedDate) AS DATETIME2(0)))
+            WHEN wo.WOStatus = 'In Progress' AND op.OperationNumber = '0010'
+            THEN DATEADD(HOUR, 8, CAST(wo.CreatedDate AS DATETIME2(0)))
+            ELSE NULL
+        END AS CompletedDateTime
+    FROM dbo.WorkOrderManagement wo
+    INNER JOIN dbo.AssetRegistry ar 
+        ON wo.AssetID = ar.AssetID
+    -- Define the 3 standard mining maintenance steps per Work Order
+    CROSS APPLY (
+        VALUES 
+            ('0010', 'Isolate energy sources, apply LOTO danger tags & complete JHA safety check', 1.00, 1, 8),
+            ('0020', 'Execute primary mechanical repair, component swap, or OEM service task',        4.50, 0, 13),
+            ('0030', 'Electrical/sensor verification, functional test, de-isolate & sign-off',       1.50, 1, 15)
+    ) AS op(OperationNumber, OperationDesc, PlannedHours, StatutorySignOff, HourOffset)
+    -- Only insert for Work Orders that do not already have operations
+    WHERE NOT EXISTS (
+        SELECT 1 
+        FROM dbo.WorkOrderOperations existing 
+        WHERE existing.WorkOrderID = wo.WorkOrderID
+    );
+
+    DECLARE @InsertedRows INT = @@ROWCOUNT;
+    COMMIT TRANSACTION;
+
+    PRINT 'Successfully generated ' + CAST(@InsertedRows AS VARCHAR(10)) + ' operations across all missing Work Orders.';
+END TRY
+BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+    THROW;
+END CATCH;
+GO
+
+/* ============================================================================
+   VERIFICATION QUERY: CONFIRM 100% WORK ORDER COVERAGE
+============================================================================ */
+SELECT 
+    COUNT(DISTINCT wo.WorkOrderID) AS TotalWorkOrders,
+    COUNT(DISTINCT op.WorkOrderID) AS WorkOrdersWithOperations,
+    COUNT(op.OperationID) AS TotalOperationRows,
+    SUM(op.PlannedHours) AS TotalPlannedHours,
+    SUM(op.ActualHours) AS TotalActualHours,
+    SUM(op.HourVariance) AS TotalHourVariance
+FROM dbo.WorkOrderManagement wo
+LEFT JOIN dbo.WorkOrderOperations op 
+    ON wo.WorkOrderID = op.WorkOrderID;
+GO
+
